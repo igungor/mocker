@@ -534,6 +534,35 @@ struct ComposeOrchestratorTests {
         #expect(ComposeOrchestrator.updatedHosts(hosts, entries: entries, managed: managed) == hosts)
     }
 
+    @Test("host.docker.internal and extra_hosts are written at start and preserved across refreshes")
+    func hostsPreservesExtraHostsAcrossRefresh() throws {
+        let extra = try HostsFile.resolveEntries(
+            addHost: ["api.local:10.0.0.9"],
+            gateway: "192.168.82.1"
+        )
+        let initialEntries = ComposeOrchestrator.hostsEntries(
+            service: "web",
+            hostname: "proj-web-1",
+            address: ComposeOrchestrator.placeholderAddress,
+            others: [],
+            extra: extra
+        )
+        let managed: Set<String> = ["web", "db", "proj-web-1"]
+        let beforeStart = ComposeOrchestrator.updatedHosts(nil, entries: initialEntries, managed: managed)
+
+        #expect(beforeStart == "127.0.0.1 localhost\n192.168.82.1 host.docker.internal\n10.0.0.9 api.local\n127.0.0.1       proj-web-1\n127.0.0.1       web\n")
+
+        let refreshedEntries = ComposeOrchestrator.hostsEntries(
+            service: "web",
+            hostname: "proj-web-1",
+            address: "192.168.82.12",
+            others: [("db", "192.168.82.10")]
+        )
+        let afterRefresh = ComposeOrchestrator.updatedHosts(beforeStart, entries: refreshedEntries, managed: managed)
+
+        #expect(afterRefresh == "127.0.0.1 localhost\n192.168.82.1 host.docker.internal\n10.0.0.9 api.local\n192.168.82.12   proj-web-1\n192.168.82.12   web\n192.168.82.10 db\n")
+    }
+
     // MARK: - Entrypoint resolution (compose `entrypoint:` support)
 
     @Test("Empty entrypoint leaves command untouched")

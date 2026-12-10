@@ -639,6 +639,7 @@ public struct ComposeService: Sendable {
     /// `tmpfs:`: paths that get an empty tmpfs, each with optional mount options after a
     /// `:` (`/run:size=64m`), passed to the runtime as is, as Docker does.
     public var tmpfs: [String] = []
+    public var extraHosts: [String] = []
 
     // Resource limits — Docker Compose spec (legacy top-level + deploy.resources)
     public var memLimit: String?
@@ -656,7 +657,7 @@ public struct ComposeService: Sendable {
 
     private enum HashCodingKeys: String, CodingKey {
         case name, image, command, entrypoint, environment, ports, volumes, networks
-        case restart, labels, hostname, workingDir, platform, user, configs, secrets, tmpfs
+        case restart, labels, hostname, workingDir, platform, user, configs, secrets, tmpfs, extraHosts
         case memLimit, cpus, memReservation, cpusReservation, memSwapLimit
         case shmSize, pidsLimit
         case restartPolicyDelay, restartPolicyMaxAttempts, restartPolicyWindow
@@ -768,6 +769,7 @@ public struct ComposeService: Sendable {
             platform: dict["platform"] as? String,
             user: parseStringValue(dict["user"]),
             tmpfs: parseStringOrList(dict["tmpfs"]),
+            extraHosts: parseExtraHosts(dict["extra_hosts"]),
             memLimit: memLimit,
             cpus: cpus,
             memReservation: memReservation,
@@ -821,6 +823,7 @@ public struct ComposeService: Sendable {
             platform: other.platform ?? platform,
             user: other.user ?? user,
             tmpfs: Self.unique(tmpfs + other.tmpfs, by: Self.keyValueKey),
+            extraHosts: Self.unique(extraHosts + other.extraHosts) { $0 },
             memLimit: other.memLimit ?? memLimit,
             cpus: other.cpus ?? cpus,
             memReservation: other.memReservation ?? memReservation,
@@ -990,6 +993,27 @@ public struct ComposeService: Sendable {
         return (value as? [Any])?.map { "\($0)" } ?? []
     }
 
+    static func parseExtraHosts(_ value: Any?) -> [String] {
+        if let list = value as? [Any] {
+            return list.map { "\($0)" }
+        }
+        if let dict = value as? [String: Any] {
+            var result: [String] = []
+            for host in dict.keys.sorted() {
+                let raw = dict[host]
+                if let addresses = raw as? [Any] {
+                    for address in addresses {
+                        result.append("\(host):\(address)")
+                    }
+                } else if let raw {
+                    result.append("\(host):\(raw)")
+                }
+            }
+            return result
+        }
+        return []
+    }
+
     // MARK: - Resource limit parsing
 
     /// Extract a string value from a YAML node (string or number).
@@ -1080,6 +1104,7 @@ extension ComposeService: Encodable {
         try c.encodeIfPresent(platform, forKey: .platform)
         try c.encodeIfPresent(user, forKey: .user)
         if !tmpfs.isEmpty { try c.encode(tmpfs, forKey: .tmpfs) }
+        if !extraHosts.isEmpty { try c.encode(extraHosts, forKey: .extraHosts) }
         try c.encodeIfPresent(memLimit, forKey: .memLimit)
         try c.encodeIfPresent(cpus, forKey: .cpus)
         try c.encodeIfPresent(memReservation, forKey: .memReservation)

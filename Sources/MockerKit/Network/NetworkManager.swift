@@ -85,6 +85,29 @@ public actor NetworkManager {
         return match
     }
 
+    public func gateway(for networkName: String? = nil) async -> String? {
+        let target = Self.targetNetworkName(from: networkName)
+        guard let target else { return nil }
+
+        guard let networks = try? await list() else { return nil }
+
+        let match = networks.first(where: { $0.name == target })
+            ?? (target == "bridge" ? networks.first(where: { $0.name == "default" }) : nil)
+
+        guard let gateway = match?.gateway, !gateway.isEmpty else { return nil }
+        return gateway
+    }
+
+    static func targetNetworkName(from spec: String?) -> String? {
+        guard let spec else { return "default" }
+        let base = spec
+            .split(separator: ",", maxSplits: 1)
+            .first
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+        if base == "none" { return nil }
+        return base.isEmpty ? "default" : base
+    }
+
     /// Connect a container to a network.
     public func connect(container: String, network: String) async throws {
         throw MockerError.operationFailed(

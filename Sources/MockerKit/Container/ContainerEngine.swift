@@ -13,6 +13,7 @@ public actor ContainerEngine {
     private let config: MockerConfig
     private let store: ContainerStore
     private let portProxy: PortProxy
+    private let networkManager: NetworkManager
 
     private static let containerCLI = CLIResolver.resolve()
 
@@ -20,6 +21,7 @@ public actor ContainerEngine {
         self.config = config
         self.store = try ContainerStore(path: config.containersPath)
         self.portProxy = PortProxy(proxiesDir: config.proxiesPath)
+        self.networkManager = try NetworkManager(config: config)
     }
 
     static func resolveContainerCLI(
@@ -56,11 +58,19 @@ public actor ContainerEngine {
         if let runtimeImage {
             runtimeConfig.image = runtimeImage
         }
+        let hostsFile = try await prepareHostsMount(for: &runtimeConfig, name: name)
         let args = Self.buildRunArguments(name: name, config: runtimeConfig)
 
-        let (output, exitCode) = try await runCLI(args)
+        let (output, exitCode): (String, Int32)
+        do {
+            (output, exitCode) = try await runCLI(args)
+        } catch {
+            if hostsFile != nil { removeContainerHostsFile(name: name) }
+            throw error
+        }
 
         guard exitCode == 0 else {
+            if hostsFile != nil { removeContainerHostsFile(name: name) }
             let msg = Self.runtimeError(output)
             throw MockerError.operationFailed(msg.isEmpty ? "container run failed" : msg)
         }
@@ -85,7 +95,13 @@ public actor ContainerEngine {
         containerConfig.rm = true
         let name = containerConfig.name ?? generateName()
 
-        let args = Self.buildRunArguments(name: name, config: containerConfig, attached: true)
+        var runtimeConfig = containerConfig
+        let hostsFile = try await prepareHostsMount(for: &runtimeConfig, name: name)
+        defer {
+            if hostsFile != nil { removeContainerHostsFile(name: name) }
+        }
+
+        let args = Self.buildRunArguments(name: name, config: runtimeConfig, attached: true)
         let (output, exitCode) = try await runCLI(args)
         return (Self.runtimeError(output), exitCode)
     }
@@ -164,8 +180,18 @@ public actor ContainerEngine {
             throw MockerError.containerAlreadyExists(existing.name)
         }
 
-        let (output, createCode) = try await runCLI(Self.buildRunArguments(name: name, config: containerConfig, subcommand: "create"))
+        var runtimeConfig = containerConfig
+        let hostsFile = try await prepareHostsMount(for: &runtimeConfig, name: name)
+
+        let (output, createCode): (String, Int32)
+        do {
+            (output, createCode) = try await runCLI(Self.buildRunArguments(name: name, config: runtimeConfig, subcommand: "create"))
+        } catch {
+            if hostsFile != nil { removeContainerHostsFile(name: name) }
+            throw error
+        }
         guard createCode == 0 else {
+            if hostsFile != nil { removeContainerHostsFile(name: name) }
             let msg = Self.runtimeError(output)
             throw MockerError.operationFailed(msg.isEmpty ? "container create failed" : msg)
         }
@@ -199,6 +225,9 @@ public actor ContainerEngine {
         if var finished = try? await fetchContainerInfo(id: name, name: name, config: containerConfig) {
             finished.exitCode = exitCode
             try await store.save(finished)
+        }
+        if containerConfig.rm, hostsFile != nil {
+            removeContainerHostsFile(name: name)
         }
         return exitCode
     }
@@ -246,6 +275,13 @@ public actor ContainerEngine {
         if let runtimeImage {
             runtimeConfig.image = runtimeImage
         }
+        let hostsFile: URL?
+        do {
+            hostsFile = try await prepareHostsMount(for: &runtimeConfig, name: name)
+        } catch {
+            try? await store.delete(name)
+            throw error
+        }
         let pid: pid_t
         do {
             pid = try AttachedProcess.spawn(
@@ -255,6 +291,7 @@ public actor ContainerEngine {
                 inheritStdin: interactive
             )
         } catch {
+            if hostsFile != nil { removeContainerHostsFile(name: name) }
             try? await store.delete(name)
             throw error
         }
@@ -276,9 +313,63 @@ public actor ContainerEngine {
             finished.exitCode = exitCode
             try await store.save(finished)
         } else {
+            if hostsFile != nil { removeContainerHostsFile(name: name) }
             try await store.delete(name)
         }
         return exitCode
+    }
+
+    static func containerHostsFile(dataRoot: String, name: String) -> URL {
+        URL(fileURLWithPath: dataRoot)
+            .appendingPathComponent("hosts", isDirectory: true)
+            .appendingPathComponent("_containers", isDirectory: true)
+            .appendingPathComponent(name, isDirectory: true)
+            .appendingPathComponent("hosts")
+    }
+
+    static func attachingHostsFile(
+        _ config: ContainerConfig,
+        name: String,
+        dataRoot: String,
+        gateway: String?
+    ) throws -> (config: ContainerConfig, hostsFile: URL?) {
+        guard !HostsFile.hasCustomHostsMount(config.volumes) else {
+            return (config, nil)
+        }
+
+        let entries = try HostsFile.resolveEntries(addHost: config.addHost, gateway: gateway)
+        guard !entries.isEmpty else {
+            return (config, nil)
+        }
+
+        let file = containerHostsFile(dataRoot: dataRoot, name: name)
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try HostsFile.render(entries: entries).write(to: file, atomically: true, encoding: .utf8)
+
+        var updated = config
+        updated.volumes.append(VolumeMount(source: file.path, destination: "/etc/hosts"))
+        return (updated, file)
+    }
+
+    private func prepareHostsMount(for runtimeConfig: inout ContainerConfig, name: String) async throws -> URL? {
+        guard !HostsFile.hasCustomHostsMount(runtimeConfig.volumes) else {
+            return nil
+        }
+
+        let gateway = await networkManager.gateway(for: runtimeConfig.network)
+        let (updated, file) = try Self.attachingHostsFile(
+            runtimeConfig,
+            name: name,
+            dataRoot: config.dataRoot,
+            gateway: gateway
+        )
+        runtimeConfig = updated
+        return file
+    }
+
+    private func removeContainerHostsFile(name: String) {
+        let dir = Self.containerHostsFile(dataRoot: config.dataRoot, name: name).deletingLastPathComponent()
+        try? FileManager.default.removeItem(at: dir)
     }
 
     /// - Parameter attached: for `run`, stay attached until the container exits, without
@@ -326,10 +417,6 @@ public actor ContainerEngine {
 
         for d in containerConfig.dns {
             args += ["--dns", d]
-        }
-
-        for host in containerConfig.addHost {
-            args += ["--add-host", host]
         }
 
         // Apple CLI supported flags
@@ -556,6 +643,7 @@ public actor ContainerEngine {
 
         try await Self.deleteInRuntime(container.name, force: force, run: { try await self.runCLI($0) })
         try await store.delete(container.id)
+        removeContainerHostsFile(name: container.name)
         return container
     }
 

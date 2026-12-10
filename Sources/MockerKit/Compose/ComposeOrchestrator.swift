@@ -938,13 +938,14 @@ public actor ComposeOrchestrator {
         hostname: String,
         address: String,
         aliases: [String] = [],
-        others: [(name: String, address: String)]
+        others: [(name: String, address: String)],
+        extra: [HostEntry] = []
     ) -> [(name: String, address: String)] {
         var own = [(name: hostname, address: address)]
         for name in [service] + aliases where !own.contains(where: { $0.name == name }) {
             own.append((name: name, address: address))
         }
-        return own + others.sorted { $0.name < $1.name }
+        return extra.map { (name: $0.name, address: $0.address) } + own + others.sorted { $0.name < $1.name }
     }
 
     /// The aliases a service has on the network it joins. The runtime attaches only that
@@ -1070,9 +1071,12 @@ public actor ComposeOrchestrator {
         _ service: ComposeService,
         containerName: String,
         composeFile: ComposeFile,
+        network: String,
         oneOff: String? = nil
     ) async throws -> URL {
         let hostname = service.hostname ?? containerName
+        let gateway = await networkManager.gateway(for: network)
+        let extra = try HostsFile.resolveEntries(addHost: service.extraHosts, gateway: gateway)
         let others = Self.namedAddresses(
             of: try await runningServices().filter { oneOff != nil || $0.service != service.name },
             composeFile: composeFile
@@ -1083,7 +1087,8 @@ public actor ComposeOrchestrator {
             hostname: hostname,
             address: Self.placeholderAddress,
             aliases: oneOff == nil ? Self.aliases(of: service.name, composeFile: composeFile) : [],
-            others: others
+            others: others,
+            extra: extra
         )
         return try writeHostsFile(
             for: oneOff ?? service.name, entries: entries, managed: Self.managedHostNames(composeFile).union([hostname]), fresh: true)
@@ -1192,7 +1197,7 @@ public actor ComposeOrchestrator {
         ) + fileObjectMounts(for: service, composeFile: composeFile)
             + [VolumeMount(
                 source: try await writeHostsFileBeforeStart(
-                    service, containerName: containerName, composeFile: composeFile, oneOff: oneOff).path,
+                    service, containerName: containerName, composeFile: composeFile, network: resolvedNetwork, oneOff: oneOff).path,
                 destination: "/etc/hosts")]
 
         // Docker's exec model concatenates entrypoint + command into one argv.
@@ -1235,6 +1240,7 @@ public actor ComposeOrchestrator {
             user: service.user,
             entrypoint: exec.entrypoint,
             platform: service.platform,
+            addHost: service.extraHosts,
             tmpfs: service.tmpfs,
             // `restartPolicy` and `shmSize` (like the soft mem/cpu reservations) are stored on the
             // config for Docker surface parity, mirroring `run`/`create`. Apple's `container` CLI

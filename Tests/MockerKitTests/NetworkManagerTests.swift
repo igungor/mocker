@@ -101,4 +101,23 @@ struct NetworkManagerTests {
             try await manager.disconnect(container: "c", network: "n")
         }
     }
+
+    @Test("gateway resolves default, named, parameterized, bridge fallback, and none networks")
+    func gatewayLookup() async throws {
+        let runner = MockProcessRunner(responses: [
+            (listJSON, 0),
+            (listJSON, 0),
+            (listJSON, 0),
+            (listJSON, 0),
+            (listJSON, 0),
+        ])
+        let manager = try NetworkManager(runner: runner, cli: "/usr/bin/container")
+
+        #expect(await manager.gateway(for: nil) == "192.168.64.1")
+        #expect(await manager.gateway(for: "shared") == "192.168.65.1")
+        #expect(await manager.gateway(for: "shared,mac=aa:bb:cc:dd:ee:ff") == "192.168.65.1")
+        #expect(await manager.gateway(for: "bridge") == "192.168.64.1")
+        #expect(await manager.gateway(for: "missing") == nil)
+        #expect(await manager.gateway(for: "none") == nil)
+    }
 }
